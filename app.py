@@ -3,16 +3,18 @@ from flask_cors import CORS
 import yt_dlp
 import os
 import re
+import tempfile
 
 app = Flask(__name__)
-CORS(app)  # Esto permite que Netlify hable con Render
+CORS(app)
 
 # Crear carpeta temporal para descargas
-os.makedirs('downloads', exist_ok=True)
+TEMP_DIR = tempfile.mkdtemp()
 
-# ============================================
-# ENDPOINT 1: Descargar una sola canción
-# ============================================
+@app.route('/ping', methods=['GET'])
+def ping():
+    return jsonify({'status': 'ok', 'message': 'BlackBox backend funcionando'})
+
 @app.route('/download', methods=['POST'])
 def download_video():
     data = request.json
@@ -21,7 +23,6 @@ def download_video():
     if not url:
         return jsonify({'error': 'No se proporcionó ninguna URL'}), 400
     
-    # Configuración para descargar solo audio MP3
     ydl_opts = {
         'format': 'bestaudio/best',
         'postprocessors': [{
@@ -29,7 +30,7 @@ def download_video():
             'preferredcodec': 'mp3',
             'preferredquality': '192',
         }],
-        'outtmpl': 'downloads/%(title)s.%(ext)s',
+        'outtmpl': os.path.join(TEMP_DIR, '%(title)s.%(ext)s'),
         'quiet': True,
         'no_warnings': True,
     }
@@ -37,11 +38,9 @@ def download_video():
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            # Obtener el nombre del archivo (puede ser .webm o .m4a antes de convertir)
             filename_base = ydl.prepare_filename(info)
             filename_mp3 = filename_base.replace('.webm', '.mp3').replace('.m4a', '.mp3')
             
-            # Enviar el archivo al usuario
             return send_file(
                 filename_mp3,
                 as_attachment=True,
@@ -50,9 +49,6 @@ def download_video():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ============================================
-# ENDPOINT 2: Descargar playlist completa
-# ============================================
 @app.route('/playlist', methods=['POST'])
 def download_playlist():
     data = request.json
@@ -61,7 +57,6 @@ def download_playlist():
     if not playlist_url:
         return jsonify({'error': 'No se proporcionó ninguna URL de playlist'}), 400
     
-    # Configuración para descargar toda la playlist
     ydl_opts = {
         'format': 'bestaudio/best',
         'postprocessors': [{
@@ -69,38 +64,55 @@ def download_playlist():
             'preferredcodec': 'mp3',
             'preferredquality': '192',
         }],
-        'outtmpl': 'downloads/%(playlist_title)s/%(title)s.%(ext)s',
+        'outtmpl': os.path.join(TEMP_DIR, '%(playlist_title)s/%(title)s.%(ext)s'),
         'quiet': True,
         'no_warnings': True,
-        'ignoreerrors': True,  # Si una canción falla, sigue con las demás
+        'ignoreerrors': True,
+        'extract_flat': 'in_playlist',
     }
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(playlist_url, download=True)
+            # Primero obtener la información de la playlist
+            info = ydl.extract_info(playlist_url, download=False)
             
-            # Contar cuántas canciones se descargaron
             entries = info.get('entries', [])
-            count = len([e for e in entries if e is not None])
+            total = len(entries)
+            
+            # Descargar cada canción
+            downloaded = 0
+            for entry in entries:
+                if entry is None:
+                    continue
+                try:
+                    video_url = f"https://www.youtube.com/watch?v={entry['id']}"
+                    ydl_opts_dl = {
+                        'format': 'bestaudio/best',
+                        'postprocessors': [{
+                            'key': 'FFmpegExtractAudio',
+                            'preferredcodec': 'mp3',
+                            'preferredquality': '192',
+                        }],
+                        'outtmpl': os.path.join(TEMP_DIR, '%(title)s.%(ext)s'),
+                        'quiet': True,
+                        'no_warnings': True,
+                    }
+                    with yt_dlp.YoutubeDL(ydl_opts_dl) as ydl_dl:
+                        ydl_dl.extract_info(video_url, download=True)
+                        downloaded += 1
+                except Exception as e:
+                    print(f"Error descargando {entry.get('title', 'desconocido')}: {e}")
+                    continue
             
             return jsonify({
                 'success': True,
-                'count': count,
+                'count': downloaded,
                 'title': info.get('title', 'Playlist'),
-                'total': len(entries)
+                'total': total
             })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ============================================
-# ENDPOINT 3: Verificar que el servidor funciona
-# ============================================
-@app.route('/ping', methods=['GET'])
-def ping():
-    return jsonify({'status': 'ok', 'message': 'BlackBox backend funcionando'})
-
-# ============================================
-# Iniciar el servidor
-# ============================================
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    app.run(host='0.0.0.0', port=5000)
